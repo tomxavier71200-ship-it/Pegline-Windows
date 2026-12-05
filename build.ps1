@@ -15,6 +15,10 @@ $refs = @(
   "/r:Microsoft.VisualBasic.dll", "/r:System.dll", "/r:System.Core.dll"
 )
 
+$metadata = Join-Path $env:WINDIR "System32\WinMetadata"
+$refs += "/r:System.Runtime.dll"
+$refs += @('Foundation', 'Storage', 'Graphics', 'Media', 'Globalization', 'UI' | ForEach-Object { "/r:$metadata\Windows.$_.winmd" })
+
 # 1. The icon, drawn by the same code the tray uses.
 & $csc /nologo /target:exe /out:build\MakeIcon.exe /r:System.Drawing.dll tools\MakeIcon.cs src\AppIcon.cs
 if ($LASTEXITCODE) { throw "MakeIcon failed" }

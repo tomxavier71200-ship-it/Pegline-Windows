@@ -8,7 +8,11 @@ $refs = @(
     "/r:$fw\System.Xaml.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
     "/r:Microsoft.VisualBasic.dll", "/r:System.dll", "/r:System.Core.dll"
 )
+$metadata = Join-Path $env:WINDIR "System32\WinMetadata"
+$refs += "/r:System.Runtime.dll"
+$refs += @('Foundation', 'Storage', 'Graphics', 'Media', 'Globalization', 'UI' | ForEach-Object { "/r:$metadata\Windows.$_.winmd" })
+
 & "$fw\csc.exe" /nologo /target:exe /main:Pegline.PreviewTests /out:build\PreviewTests.exe /win32manifest:src\app.manifest $refs (Get-ChildItem src\*.cs).FullName (Get-ChildItem tests\*.cs).FullName
 if ($LASTEXITCODE) { throw "Test build failed" }
 & build\PreviewTests.exe
-if ($LASTEXITCODE) { throw "Preview tests failed" }
+if ($LASTEXITCODE) { throw "Tests failed" }

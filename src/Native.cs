@@ -107,7 +107,13 @@ namespace Pegline
         /// in the folder's properties, so it is asked for, not guessed.
         public static string ScreenshotsFolder()
         {
-            var id = new Guid("b7bede81-df94-4682-a7d8-57a52620b86f");
+            return KnownFolder("b7bede81-df94-4682-a7d8-57a52620b86f") ?? System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screenshots");
+        }
+
+        public static string KnownFolder(string identifier)
+        {
+            var id = new Guid(identifier);
             IntPtr p;
             if (SHGetKnownFolderPath(id, 0, IntPtr.Zero, out p) == 0)
             {
@@ -115,8 +121,7 @@ namespace Pegline
                 Marshal.FreeCoTaskMem(p);
                 return path;
             }
-            return System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screenshots");
+            return null;
         }
     }
 }

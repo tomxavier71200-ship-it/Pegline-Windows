@@ -18,6 +18,7 @@ namespace Pegline
         public static readonly Shortcut DefaultSnip = new Shortcut(Native.MOD_CONTROL | Native.MOD_ALT, 'S');
         /// Ctrl+Alt+N: hang the copied text as a note.
         public static readonly Shortcut DefaultNote = new Shortcut(Native.MOD_CONTROL | Native.MOD_ALT, 'N');
+        public static readonly Shortcut DefaultSearch = new Shortcut(Native.MOD_CONTROL | Native.MOD_ALT, 'F');
         public static readonly Shortcut Toggle = new Shortcut(Native.MOD_CONTROL | Native.MOD_ALT, 'T');
 
         public Shortcut(uint mods, uint vk)

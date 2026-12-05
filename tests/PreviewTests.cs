@@ -22,7 +22,9 @@ namespace Pegline
                 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 HoverPreviewTests.Run();
                 RunWindowTests();
-                Console.WriteLine("All preview tests passed.");
+                CaptureSearchTests.Run();
+                FeatureTests.Run();
+                Console.WriteLine("All tests passed.");
                 app.Shutdown();
                 return 0;
             }
@@ -86,7 +88,9 @@ namespace Pegline
             try
             {
                 owner.Show();
-                Pump(30);
+                owner.Activate();
+                Pump(120);
+                var ownerHandle = new System.Windows.Interop.WindowInteropHelper(owner).Handle;
                 var foreground = Native.GetForegroundWindow();
                 var screen = Forms.Screen.PrimaryScreen;
                 var area = screen.WorkingArea;
@@ -99,7 +103,10 @@ namespace Pegline
                 preview.Update(item, anchor, screen, start.AddSeconds(1));
                 Until(() => VisiblePreview() != null);
                 var window = VisiblePreview();
-                Check(Native.GetForegroundWindow() == foreground, "Opening preview stole keyboard focus.");
+                var previewHandle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+                var after = Native.GetForegroundWindow();
+                Check(after != previewHandle && (after == foreground || after == ownerHandle),
+                    "Opening preview stole keyboard focus (before " + foreground + ", after " + after + ", owner " + ownerHandle + ").");
                 var bounds = window.PixelBounds;
                 Check(area.Contains(bounds), "Preview escaped its monitor working area.");
                 Check(bounds.Top >= anchor.Bottom, "Preview covers its hovered photo.");

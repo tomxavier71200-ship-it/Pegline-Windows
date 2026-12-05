@@ -24,6 +24,8 @@ namespace Pegline
         /// Every photo hangs a little crooked, like on a real line.
         public readonly double Tilt = rnd.NextDouble() * 5 - 2.5;
         public bool Falling;
+        public bool Pinned;
+        public bool Held;
         /// Still flying in from where it was captured; the card waits hidden.
         public bool Flying;
         /// Seconds in a row the file has been missing, as the timer saw it.
@@ -31,6 +33,7 @@ namespace Pegline
 
         /// A sticky note rather than a picture.
         public bool IsNote { get { return Notes.IsNote(Path); } }
+        public bool IsVideo { get { return VideoFiles.Accepts(Path); } }
 
         public Pegged(string path, BitmapSource thumb)
         {
@@ -52,6 +55,9 @@ namespace Pegline
     {
         public readonly List<Pegged> Items = new List<Pegged>();
         public Guid CopiedId, DraggingId, PressedId, HoverId;
+        readonly HashSet<Guid> selection = new HashSet<Guid>();
+        public event Action SelectionChanged;
+        readonly Dictionary<Guid, Window> heldCards = new Dictionary<Guid, Window>();
         /// Whether the line has slid down into view.
         public bool Revealed;
         public int MaxItems = 8;
@@ -95,11 +101,97 @@ namespace Pegline
             set { Settings.Set("soundOff", !value); }
         }
 
-        public int LiveCount { get { return Items.Count(i => !i.Falling); } }
+        public int LiveCount { get { return Items.Count(i => !i.Falling && !i.Held); } }
 
         public Pegged Find(Guid id) { return Items.FirstOrDefault(i => i.Id == id); }
 
         void Notify() { if (Changed != null) Changed(); }
+        public bool HasSelection { get { return selection.Count > 0; } }
+        public bool IsSelected(Guid id) { return selection.Contains(id); }
+
+        public void ToggleSelection(Guid id)
+        {
+            var item = Find(id);
+            if (item == null || item.Falling || item.Held) return;
+            if (!selection.Remove(id)) selection.Add(id);
+            NotifySelection();
+        }
+
+        public void ClearSelection()
+        {
+            if (!HasSelection) return;
+            selection.Clear();
+            NotifySelection();
+        }
+
+        public void KeepSelection(HashSet<Guid> visible)
+        {
+            if (visible != null && selection.RemoveWhere(id => !visible.Contains(id)) > 0) NotifySelection();
+        }
+
+        void NotifySelection()
+        {
+            if (SelectionChanged != null) SelectionChanged();
+        }
+
+        internal Pegged[] SelectedItems(Guid fallback)
+        {
+            bool batch = fallback == Guid.Empty || selection.Contains(fallback);
+            return Items.Where(item => !item.Falling && !item.Held &&
+                (batch ? selection.Contains(item.Id) : item.Id == fallback)).ToArray();
+        }
+
+        internal static DataObject FileTransfer(IEnumerable<Pegged> items)
+        {
+            var paths = new StringCollection();
+            foreach (var item in items)
+                if (File.Exists(item.Path)) paths.Add(item.Path);
+            if (paths.Count == 0) return null;
+            var data = new DataObject();
+            data.SetFileDropList(paths);
+            return data;
+        }
+
+        internal static DataObject BatchClipboard(Pegged[] items)
+        {
+            var data = FileTransfer(items);
+            if (data == null) return null;
+            var notes = items.Where(item => item.IsNote).Select(item => Notes.Read(item.Path))
+                .Where(text => text != null).ToArray();
+            if (notes.Length > 0) data.SetText(string.Join(Environment.NewLine + Environment.NewLine, notes), TextDataFormat.UnicodeText);
+            var firstImage = items.FirstOrDefault(item => !item.IsNote && !item.IsVideo && File.Exists(item.Path));
+            if (firstImage != null)
+            {
+                var image = Thumbnails.Load(firstImage.Path, 0);
+                if (image != null) data.SetImage(image);
+                var png = PngData(firstImage.Path, image);
+                if (png != null) data.SetData("PNG", new MemoryStream(png));
+            }
+            return data;
+        }
+
+        public void CopySelection()
+        {
+            var selected = SelectedItems(Guid.Empty);
+            if (selected.Length == 0) return;
+            if (selected.Length == 1) { Copy(selected[0].Id); return; }
+            try
+            {
+                var data = BatchClipboard(selected);
+                if (data == null) return;
+                ClipboardCatcher.IgnoreNext();
+                PutOnClipboard(data);
+                if (SoundOn) Sounds.Tink();
+            }
+            catch (Exception) { System.Media.SystemSounds.Beep.Play(); }
+        }
+
+        public void DiscardSelection()
+        {
+            var selected = SelectedItems(Guid.Empty);
+            ClearSelection();
+            foreach (var item in selected) Discard(item.Id);
+        }
 
         static void After(double seconds, Action action)
         {
@@ -110,19 +202,15 @@ namespace Pegline
 
         // Hanging and dropping
 
-        public Guid Hang(string path, bool quietly = false, bool flying = false)
+        public Guid Hang(string path, bool quietly = false, bool flying = false, bool pinned = false)
         {
             if (Items.Any(i => SamePath(i.Path, path) && !i.Falling)) return Guid.Empty;
             var thumb = LoadThumb(path);
             if (thumb == null) return Guid.Empty;
-            var item = new Pegged(path, thumb) { Flying = flying };
+            var item = new Pegged(path, thumb) { Flying = flying, Pinned = pinned };
             Items.Add(item);
-            // A full line lets the oldest photo fall off the far end.
-            while (LiveCount > MaxItems)
-            {
-                var oldest = Items.First(i => !i.Falling);
-                Drop(oldest.Id, true);
-            }
+            if (item.IsVideo) LoadVideoPoster(item);
+            TrimToCapacity(Guid.Empty);
             Save();
             if (!quietly && SoundOn) Sounds.Tink();
             Notify();
@@ -130,6 +218,16 @@ namespace Pegline
         }
 
         /// The capture has reached the line: the real card takes over.
+        void TrimToCapacity(Guid keep)
+        {
+            while (LiveCount > MaxItems)
+            {
+                var oldest = Items.FirstOrDefault(item => item.Id != keep && !item.Falling && !item.Pinned && !item.Held);
+                if (oldest == null) break;
+                Drop(oldest.Id, true);
+            }
+        }
+
         public void Land(Guid id)
         {
             var item = Find(id);
@@ -144,6 +242,9 @@ namespace Pegline
             if (item == null || item.Falling) return;
             if (OnFall != null) OnFall(item);
             item.Falling = true;
+            Window held;
+            if (heldCards.TryGetValue(id, out held)) held.Close();
+            if (selection.Remove(id)) NotifySelection();
             Save();
             if (!quietly && SoundOn) Sounds.Pop();
             Notify();
@@ -152,6 +253,21 @@ namespace Pegline
                 Items.Remove(item);
                 Notify();
             });
+        }
+
+        public void TogglePin(Guid id)
+        {
+            var item = Find(id);
+            if (item == null || item.Falling) return;
+            if (!item.Pinned && Items.Count(piece => !piece.Falling && !piece.Held && piece.Pinned) >= MaxItems - 1)
+            {
+                MessageBox.Show(Loc.L("Unpin a card to make room for new captures.",
+                    "Desfija una tarjeta para dejar sitio a nuevas capturas.", "请取消固定一张卡片，为新截图留出空间。"), "Pegline");
+                return;
+            }
+            item.Pinned = !item.Pinned;
+            Save();
+            Notify();
         }
 
         public void Clear()
@@ -237,7 +353,46 @@ namespace Pegline
 
         static BitmapSource LoadThumb(string path)
         {
-            return Notes.IsNote(path) ? Notes.Thumb(path) : Thumbnails.Load(path, 480);
+            if (Notes.IsNote(path)) return Notes.Thumb(path);
+            if (VideoFiles.Accepts(path)) return File.Exists(path) ? VideoFiles.Placeholder() : null;
+            return Thumbnails.Load(path, 480);
+        }
+
+        async void LoadVideoPoster(Pegged item)
+        {
+            string path = item.Path;
+            DateTime stamp = item.LastWrite;
+            var poster = await VideoFiles.Poster(path);
+            if (poster == null || item.Falling || item.Path != path || item.LastWrite != stamp) return;
+            item.Thumb = poster;
+            Notify();
+        }
+
+        public void Hold(Guid id)
+        {
+            var item = Find(id);
+            if (item == null || item.Falling || item.Held || !File.Exists(item.Path)) return;
+            Window window = item.IsVideo ? (Window)new VideoWindow(item.Path, path => Hang(path), false, true)
+                : new HeldCardWindow(item, () => Copy(id));
+            window.Closed += delegate
+            {
+                heldCards.Remove(id);
+                item.Held = false;
+                if (item.Falling) return;
+                TrimToCapacity(id);
+                Notify();
+            };
+            heldCards.Add(id, window);
+            item.Held = true;
+            if (selection.Remove(id)) NotifySelection();
+            try { window.Show(); }
+            catch
+            {
+                heldCards.Remove(id);
+                item.Held = false;
+                throw;
+            }
+            Notify();
         }
 
         /// A note in another colour: saved with the note, redrawn at once.
@@ -265,6 +420,8 @@ namespace Pegline
                     if (text == null) throw new IOException();
                     data.SetText(text, TextDataFormat.UnicodeText);
                 }
+                else if (item.IsVideo)
+                    data.SetFileDropList(new StringCollection { item.Path });
                 else
                 {
                     var full = Thumbnails.Load(item.Path, 0);
@@ -329,8 +486,16 @@ namespace Pegline
         {
             var item = Find(id);
             if (item == null) return;
-            try { Process.Start(new ProcessStartInfo(item.Path) { UseShellExecute = true }); }
+            if (item.IsVideo) { OpenVideo(item, false); return; }
+            var link = item.IsNote ? Notes.WebLink(Notes.Read(item.Path)) : null;
+            try { Process.Start(new ProcessStartInfo(link == null ? item.Path : link.AbsoluteUri) { UseShellExecute = true }); }
             catch (Exception) { System.Media.SystemSounds.Beep.Play(); }
+        }
+
+        void OpenVideo(Pegged item, bool trim)
+        {
+            if (!File.Exists(item.Path)) { Prune(); return; }
+            new VideoWindow(item.Path, path => Hang(path), trim).Show();
         }
 
         /// Moves the file to the Recycle Bin and takes the photo off the line.
@@ -438,6 +603,7 @@ namespace Pegline
         {
             var item = Find(id);
             if (item == null) return;
+            if (item.IsVideo) { OpenVideo(item, true); return; }
             if (item.IsNote)
             {
                 // Saving in Notepad redraws the note on the line.
@@ -471,6 +637,7 @@ namespace Pegline
                 if (thumb == null) continue;   // still being written, try next second
                 item.LastWrite = stamp;
                 item.Thumb = thumb;
+                if (item.IsVideo) LoadVideoPoster(item);
                 changed = true;
             }
             if (changed) Notify();
@@ -480,7 +647,7 @@ namespace Pegline
 
         void Save()
         {
-            Settings.Pegged = Items.Where(i => !i.Falling).Select(i => i.Path).ToArray();
+            Settings.Pegged = Items.Where(i => !i.Falling).Select(i => i.Pinned ? "*" + i.Path : i.Path).ToArray();
         }
 
         void Restore()
@@ -489,8 +656,12 @@ namespace Pegline
             // bring everything back and let the next capture trim it.
             int max = MaxItems;
             MaxItems = int.MaxValue;
-            foreach (var path in Settings.Pegged)
-                if (path.Length > 0 && File.Exists(path)) Hang(path, true);
+            foreach (var entry in Settings.Pegged)
+            {
+                bool pinned = entry.StartsWith("*", StringComparison.Ordinal);
+                string path = pinned ? entry.Substring(1) : entry;
+                if (path.Length > 0 && File.Exists(path)) Hang(path, quietly: true, pinned: pinned);
+            }
             MaxItems = max;
         }
 

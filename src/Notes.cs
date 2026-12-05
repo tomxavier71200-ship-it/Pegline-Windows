@@ -60,6 +60,17 @@ namespace Pegline
             return path;
         }
 
+        public static Uri WebLink(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            var candidate = text.Trim();
+            foreach (char character in candidate)
+                if (char.IsWhiteSpace(character)) return null;
+            Uri uri;
+            return Uri.TryCreate(candidate, UriKind.Absolute, out uri) && uri.Host.Length > 0 &&
+                (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp) ? uri : null;
+        }
+
         public static string Read(string path)
         {
             try
@@ -87,7 +98,10 @@ namespace Pegline
         public static BitmapSource Thumb(string path)
         {
             string text = Read(path);
-            return text == null ? null : Render(text, ColorOf(path));
+            if (text == null) return null;
+            var link = WebLink(text);
+            return link == null ? Render(text, ColorOf(path))
+                : Render(link.Host + Environment.NewLine + link.PathAndQuery, 1);
         }
 
         /// A sheet of paper, 136 by 88 points, drawn at three times that so it

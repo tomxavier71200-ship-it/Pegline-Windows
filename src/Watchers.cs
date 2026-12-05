@@ -13,14 +13,16 @@ namespace Pegline
     /// Watches the folder Windows saves screenshots to and reports new ones.
     /// Pegline never takes screenshots itself: you keep Win+PrtScn, the
     /// Snipping Tool or anything else, and the line just picks them up.
-    class ScreenshotWatcher
+    class CaptureFolderWatcher
     {
         public readonly string Folder;
         readonly Action<string> onNew;
         readonly Action onChange;
+        readonly Func<string, bool> accepts;
         readonly HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly DispatcherTimer pending = new DispatcherTimer();
         FileSystemWatcher fsw;
+        bool stopped;
         /// Anything created after the app launched counts as new, even if it
         /// landed before the watcher was ready.
         readonly DateTime launch = DateTime.UtcNow;
@@ -29,14 +31,15 @@ namespace Pegline
             { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff" };
         static readonly HashSet<string> excluded = new HashSet<string> { "thumbs.db", "desktop.ini", ".ds_store" };
 
-        public ScreenshotWatcher(string folder, Action<string> onNew, Action onChange)
+        public CaptureFolderWatcher(string folder, Action<string> onNew, Action onChange, Func<string, bool> accepts = null)
         {
             Folder = folder;
             this.onNew = onNew;
             this.onChange = onChange;
+            this.accepts = accepts ?? (path => imageExtensions.Contains(Path.GetExtension(path)));
             // A screenshot is written to a temp name and renamed, or written
             // in several chunks; give it a moment.
-            pending.Interval = TimeSpan.FromSeconds(0.25);
+            pending.Interval = TimeSpan.FromSeconds(accepts == null ? 0.25 : 0.75);
             pending.Tick += delegate { pending.Stop(); Scan(); };
         }
 
@@ -66,7 +69,6 @@ namespace Pegline
 
         void Watch()
         {
-            Scan();
             try
             {
                 fsw = new FileSystemWatcher(Folder) { IncludeSubdirectories = false, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size };
@@ -78,10 +80,12 @@ namespace Pegline
                 fsw.EnableRaisingEvents = true;
             }
             catch (Exception) { }
+            Scan();
         }
 
         public void Stop()
         {
+            stopped = true;
             pending.Stop();
             if (waitForFolder != null) { waitForFolder.Stop(); waitForFolder = null; }
             if (fsw != null) { fsw.Dispose(); fsw = null; }
@@ -91,6 +95,7 @@ namespace Pegline
         {
             Application.Current.Dispatcher.BeginInvoke(new Action(delegate
             {
+                if (stopped) return;
                 pending.Stop();
                 pending.Start();
             }));
@@ -118,7 +123,7 @@ namespace Pegline
             try
             {
                 return Directory.GetFiles(Folder)
-                    .Where(f => imageExtensions.Contains(Path.GetExtension(f))
+                    .Where(f => accepts(f)
                                 && !excluded.Contains(Path.GetFileName(f).ToLowerInvariant())
                                 && (File.GetAttributes(f) & FileAttributes.Hidden) == 0)
                     .OrderBy(CreationTime).ToList();
@@ -153,14 +158,15 @@ namespace Pegline
         readonly HwndSource window;
         readonly Action<string, Rect?, bool> onCapture;
         readonly Action onHotKey;
+        readonly Action<string> onText;
         readonly DispatcherTimer settle = new DispatcherTimer();
         IntPtr foregroundAtCapture;
-        public bool Enabled;
+        public bool Enabled, CaptureImages, CaptureText, CaptureLinks;
         public bool HotKeyRegistered;
         const int HotKeyId = 0x5045;
         /// The shortcuts you can choose: one starts a screenshot, one hangs
         /// the copied text as a note.
-        public const int SnipKeyId = 0x5046, NoteKeyId = 0x5047;
+        public const int SnipKeyId = 0x5046, NoteKeyId = 0x5047, SearchKeyId = 0x5048;
         readonly Dictionary<int, Action> keyActions = new Dictionary<int, Action>();
         readonly Dictionary<int, Shortcut> keys = new Dictionary<int, Shortcut>();
         readonly HashSet<int> held = new HashSet<int>();
@@ -175,12 +181,15 @@ namespace Pegline
             ignoreUntil = DateTime.UtcNow.AddSeconds(1);
         }
 
-        public ClipboardCatcher(Action<string, Rect?, bool> onCapture, Action onHotKey, Action onSnipKey, Action onNoteKey)
+        public ClipboardCatcher(Action<string, Rect?, bool> onCapture, Action onHotKey, Action onSnipKey, Action onNoteKey,
+            Action onSearchKey, Action<string> onText)
         {
             this.onCapture = onCapture;
             this.onHotKey = onHotKey;
             keyActions[SnipKeyId] = onSnipKey;
             keyActions[NoteKeyId] = onNoteKey;
+            keyActions[SearchKeyId] = onSearchKey;
+            this.onText = onText;
             var p = new HwndSourceParameters("PeglineMessages") { ParentWindow = Native.HWND_MESSAGE, Width = 0, Height = 0 };
             window = new HwndSource(p);
             window.AddHook(WndProc);
@@ -195,6 +204,7 @@ namespace Pegline
 
         public void Dispose()
         {
+            settle.Stop();
             Native.RemoveClipboardFormatListener(window.Handle);
             Native.UnregisterHotKey(window.Handle, HotKeyId);
             foreach (int id in keyActions.Keys) Native.UnregisterHotKey(window.Handle, id);
@@ -252,7 +262,7 @@ namespace Pegline
                 keyActions[w.ToInt32()]();
                 handled = true;
             }
-            else if (msg == Native.WM_CLIPBOARDUPDATE && (Enabled || DateTime.UtcNow < armedUntil)
+            else if (msg == Native.WM_CLIPBOARDUPDATE && (Enabled || CaptureImages || CaptureText || CaptureLinks || DateTime.UtcNow < armedUntil)
                      && DateTime.UtcNow > ignoreUntil && !OwnedByUs())
             {
                 Trace.Write("clipboard update");
@@ -306,30 +316,59 @@ namespace Pegline
             return pid == (uint)Process.GetCurrentProcess().Id;
         }
 
+        internal static bool IsPrivate(IDataObject data)
+        {
+            if (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing", false) ||
+                data.GetDataPresent("Clipboard Viewer Ignore", false) ||
+                data.GetDataPresent("KeePass Protected Clipboard", false))
+                return true;
+
+            const string historyFormat = "CanIncludeInClipboardHistory";
+            if (!data.GetDataPresent(historyFormat, false)) return false;
+            var value = data.GetData(historyFormat, false);
+            if (value is int) return (int)value == 0;
+            byte[] bytes = value as byte[];
+            var stream = value as MemoryStream;
+            if (stream != null) bytes = stream.ToArray();
+            return bytes == null || bytes.Length < 4 || BitConverter.ToInt32(bytes, 0) == 0;
+        }
+
         void Read()
         {
+            if (DateTime.UtcNow <= ignoreUntil || OwnedByUs()) return;
+            bool armed = DateTime.UtcNow < armedUntil;
             BitmapSource image = null;
+            bool screenshot = false;
             for (int attempt = 0; attempt < 4 && image == null; attempt++)
             {
                 try
                 {
                     var data = Clipboard.GetDataObject();
-                    if (data == null) return;
-                    // Only a bare image is a screenshot. A picture copied in a
-                    // browser or a document comes with HTML, text or a file.
-                    if (data.GetDataPresent(DataFormats.Html) || data.GetDataPresent(DataFormats.UnicodeText)
-                        || data.GetDataPresent(DataFormats.FileDrop) || data.GetDataPresent(DataFormats.Rtf))
-                        return;
-                    if (data.GetDataPresent("PNG"))
+                    if (data == null || IsPrivate(data) || data.GetDataPresent(DataFormats.FileDrop)) return;
+                    bool hasText = data.GetDataPresent(DataFormats.UnicodeText);
+                    bool hasPicture = data.GetDataPresent("PNG") || data.GetDataPresent(DataFormats.Bitmap);
+                    screenshot = hasPicture && !hasText &&
+                        !data.GetDataPresent(DataFormats.Html) && !data.GetDataPresent(DataFormats.Rtf);
+                    if (hasPicture && (CaptureImages || (screenshot && (Enabled || armed))))
                     {
-                        var stream = data.GetData("PNG") as MemoryStream;
-                        if (stream != null)
+                        if (data.GetDataPresent("PNG"))
                         {
-                            var dec = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-                            image = dec.Frames[0];
+                            var stream = data.GetData("PNG") as MemoryStream;
+                            if (stream != null)
+                            {
+                                var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                                image = decoder.Frames[0];
+                            }
                         }
+                        if (image == null && data.GetDataPresent(DataFormats.Bitmap)) image = Clipboard.GetImage();
                     }
-                    if (image == null && data.GetDataPresent(DataFormats.Bitmap)) image = Clipboard.GetImage();
+                    else if (!hasPicture && hasText)
+                    {
+                        string text = data.GetData(DataFormats.UnicodeText) as string;
+                        if (!string.IsNullOrWhiteSpace(text) && text.Length <= 100000 &&
+                            (Notes.WebLink(text) == null ? CaptureText : CaptureLinks))
+                            onText(text);
+                    }
                     if (image == null) return;
                 }
                 catch (System.Runtime.InteropServices.COMException)
@@ -351,14 +390,18 @@ namespace Pegline
             try
             {
                 Directory.CreateDirectory(Line.InboxFolder);
-                string name = Loc.L("Screenshot", "Captura", "截图") + " " + DateTime.Now.ToString("yyyy-MM-dd HHmmss") + ".png";
+                string prefix = screenshot ? Loc.L("Screenshot", "Captura", "截图") : Loc.L("Image", "Imagen", "图片");
+                string name = prefix + " " + DateTime.Now.ToString("yyyy-MM-dd HHmmss") + ".png";
                 string path = Line.UniquePath(Line.InboxFolder, name);
                 var enc = new PngBitmapEncoder();
                 enc.Frames.Add(BitmapFrame.Create(image));
                 using (var fs = File.Create(path)) enc.Save(fs);
-                bool edit = editArmed && DateTime.UtcNow < armedUntil;
-                armedUntil = DateTime.MinValue;
-                editArmed = false;
+                bool edit = screenshot && editArmed && armed;
+                if (screenshot)
+                {
+                    armedUntil = DateTime.MinValue;
+                    editArmed = false;
+                }
                 onCapture(path, CaptureArea.Guess(image.PixelWidth, image.PixelHeight, foregroundAtCapture), edit);
             }
             catch (Exception) { }

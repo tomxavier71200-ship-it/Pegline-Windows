@@ -114,6 +114,9 @@ namespace Pegline
         readonly Line line;
         readonly Grid frameHost = new Grid();
         readonly Border frame = new Border();
+        static readonly Brush SelectionOutline = new SolidColorBrush(Color.FromRgb(51, 125, 232));
+        readonly Brush normalOutline = Frame.Edge();
+        bool selected;
         readonly Image photo = new Image();
         readonly Grid cross = new Grid();
         readonly Border copiedLabel = new Border();
@@ -150,7 +153,7 @@ namespace Pegline
 
             frame.CornerRadius = new CornerRadius(Frame.Radius);
             frame.Background = Frame.Glass();
-            frame.BorderBrush = Frame.Edge();
+            frame.BorderBrush = normalOutline;
             frame.BorderThickness = new Thickness(0.75);
             frame.Effect = shadow;
             frameHost.Children.Add(frame);
@@ -158,6 +161,16 @@ namespace Pegline
             RenderOptions.SetBitmapScalingMode(photo, BitmapScalingMode.HighQuality);
             photo.Margin = new Thickness(Frame.Inset);
             frameHost.Children.Add(photo);
+            if (item.IsVideo)
+            {
+                frameHost.Children.Add(new Border
+                {
+                    Width = 31, Height = 31, CornerRadius = new CornerRadius(16), Background = new SolidColorBrush(Color.FromArgb(185, 26, 29, 34)),
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+                    Child = new TextBlock { Text = "▶", Foreground = Brushes.White, FontSize = 13, Margin = new Thickness(2, 0, 0, 1),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+                });
+            }
 
             // The discard cross in the top left corner, shown on hover.
             cross.Width = cross.Height = 20;
@@ -423,6 +436,14 @@ namespace Pegline
             rotate.Angle = swing.Value + Item.Tilt;
             scale.ScaleX = scale.ScaleY = press.Value;
             Opacity = opacity;
+            bool nowSelected = line.IsSelected(Item.Id);
+            if (selected != nowSelected)
+            {
+                selected = nowSelected;
+                frame.BorderBrush = selected ? SelectionOutline : normalOutline;
+                frame.BorderThickness = new Thickness(selected ? 2 : 0.75);
+            }
+            pin.Opacity = Item.Pinned ? 0.57 : 1;
             frameHost.Opacity = dragging ? 0.45 : 1;
             cross.Opacity = dragging ? 0 : crossOpacity;
             cross.RenderTransform = new ScaleTransform(0.6 + 0.4 * crossOpacity, 0.6 + 0.4 * crossOpacity, 10, 10);

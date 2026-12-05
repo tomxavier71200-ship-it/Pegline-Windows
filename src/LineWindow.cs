@@ -4,6 +4,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using Forms = System.Windows.Forms;
@@ -154,6 +155,7 @@ namespace Pegline
         public IntPtr Handle;
         public Forms.Screen Screen;
         bool clickThrough = true;
+        IntPtr previousForeground;
 
         public LineWindow(Line line)
         {
@@ -192,19 +194,50 @@ namespace Pegline
                 Native.SetExStyle(Handle, Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT, true);
                 HwndSource.FromHwnd(Handle).AddHook(WndProc);
             };
+            Focusable = true;
+            PreviewKeyDown += OnSelectionKey;
+            line.SelectionChanged += UpdateSelectionFocus;
             CompositionTarget.Rendering += OnFrame;
             line.Gust += delegate { foreach (var c in cards.Values) c.Breeze(rnd); };
         }
 
-        static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
+        IntPtr WndProc(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
         {
             // Clicking a photo must not pull focus from the app you are in.
-            if (msg == Native.WM_MOUSEACTIVATE)
+            if (msg == Native.WM_MOUSEACTIVATE && !line.HasSelection)
             {
                 handled = true;
                 return new IntPtr(Native.MA_NOACTIVATE);
             }
             return IntPtr.Zero;
+        }
+
+        void UpdateSelectionFocus()
+        {
+            if (Handle == IntPtr.Zero || !IsVisible) return;
+            Native.SetExStyle(Handle, Native.WS_EX_NOACTIVATE, !line.HasSelection);
+            if (line.HasSelection && Native.GetForegroundWindow() != Handle)
+            {
+                previousForeground = Native.GetForegroundWindow();
+                Native.SetForegroundWindow(Handle);
+                Keyboard.Focus(this);
+            }
+            else if (!line.HasSelection)
+            {
+                if (previousForeground != IntPtr.Zero && Native.GetForegroundWindow() == Handle)
+                    Native.SetForegroundWindow(previousForeground);
+                previousForeground = IntPtr.Zero;
+            }
+        }
+
+        void OnSelectionKey(object sender, KeyEventArgs args)
+        {
+            if (!line.HasSelection) return;
+            if (args.Key == Key.Escape) line.ClearSelection();
+            else if (args.Key == Key.Delete || args.Key == Key.Back) line.DiscardSelection();
+            else if (args.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control) line.CopySelection();
+            else return;
+            args.Handled = true;
         }
 
         /// The line hangs on the screen you are using, which is the one with
@@ -253,14 +286,17 @@ namespace Pegline
 
         /// Where a card will hang, in device pixels, using the same layout as
         /// the line itself.
+        List<Pegged> visibleItems = new List<Pegged>();
+        public HashSet<Guid> SearchMatches;
+
         public Rect? CardFrame(Guid id)
         {
-            int index = line.Items.FindIndex(i => i.Id == id);
+            int index = visibleItems.FindIndex(i => i.Id == id);
             if (index < 0) return null;
             double width = DipWidth;
-            double x = Layout.X(index, line.Items.Count, width);
+            double x = Layout.X(index, visibleItems.Count, width);
             double top = Layout.RopeY(x, width) - Layout.PinAbove + Frame.CardOffsetBelowTop;
-            var thumb = line.Items[index].Thumb;
+            var thumb = visibleItems[index].Thumb;
             var size = Frame.CardSize(thumb.PixelWidth, thumb.PixelHeight);
             return ToScreen(new Rect(x - size.Width / 2, top, size.Width, size.Height));
         }
@@ -281,17 +317,19 @@ namespace Pegline
         public void Sync()
         {
             double width = DipWidth;
-            var live = new HashSet<Guid>(line.Items.Select(i => i.Id));
+            visibleItems = line.Items.Where(item => !item.Held && (SearchMatches == null || SearchMatches.Contains(item.Id)))
+                .OrderByDescending(item => item.Pinned).ToList();
+            var live = new HashSet<Guid>(visibleItems.Select(i => i.Id));
             foreach (var gone in cards.Keys.Where(k => !live.Contains(k)).ToList())
             {
                 slider.Children.Remove(cards[gone]);
                 cards.Remove(gone);
             }
-            for (int i = 0; i < line.Items.Count; i++)
+            for (int i = 0; i < visibleItems.Count; i++)
             {
-                var item = line.Items[i];
+                var item = visibleItems[i];
                 if (cards.ContainsKey(item.Id)) continue;
-                var card = new CardView(item, line, Layout.X(i, line.Items.Count, width));
+                var card = new CardView(item, line, Layout.X(i, visibleItems.Count, width));
                 cards[item.Id] = card;
                 slider.Children.Add(card);
             }
@@ -364,17 +402,17 @@ namespace Pegline
             }
             slide.Y = slideSpring.Value;
 
-            hintOpacity += ((line.Items.Count == 0 ? 1 : 0) - hintOpacity) * Math.Min(1, dt / 0.3 * 2);
+            hintOpacity += ((visibleItems.Count == 0 && SearchMatches == null ? 1 : 0) - hintOpacity) * Math.Min(1, dt / 0.3 * 2);
             hint.Opacity = hintOpacity;
             hint.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(hint, width / 2 - hint.DesiredSize.Width / 2);
             Canvas.SetTop(hint, Layout.RopeY(width / 2, width) + 34 - hint.DesiredSize.Height / 2);
 
-            for (int i = 0; i < line.Items.Count; i++)
+            for (int i = 0; i < visibleItems.Count; i++)
             {
                 CardView card;
-                if (cards.TryGetValue(line.Items[i].Id, out card))
-                    card.Step(dt, Layout.X(i, line.Items.Count, width), width);
+                if (cards.TryGetValue(visibleItems[i].Id, out card))
+                    card.Step(dt, Layout.X(i, visibleItems.Count, width), width);
             }
         }
     }

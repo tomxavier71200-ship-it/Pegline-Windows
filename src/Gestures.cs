@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Specialized;
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -58,12 +56,21 @@ namespace Pegline
                 if (down == null || startedDrag) return;
                 didLongPress = true;
                 endPress();
+                line.ClearSelection();
                 line.Markup(id);
             };
 
             target.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
+                if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+                {
+                    down = null;
+                    endPress();
+                    line.ToggleSelection(id);
+                    return;
+                }
+                if (!line.IsSelected(id)) line.ClearSelection();
                 if (card.InCross(e.GetPosition(target)))
                 {
                     down = null;
@@ -74,6 +81,7 @@ namespace Pegline
                 {
                     down = null;
                     endPress();
+                    line.ClearSelection();
                     line.Open(id);
                     return;
                 }
@@ -102,7 +110,11 @@ namespace Pegline
                 e.Handled = true;
                 endPress();
                 target.ReleaseMouseCapture();
-                if (down != null && !startedDrag && !didLongPress) line.Copy(id);
+                if (down != null && !startedDrag && !didLongPress)
+                {
+                    line.ClearSelection();
+                    line.Copy(id);
+                }
                 down = null;
                 didLongPress = false;
             };
@@ -119,11 +131,9 @@ namespace Pegline
         static void Drag(FrameworkElement source, CardView card, Line line)
         {
             Guid id = card.Item.Id;
-            string path = card.Item.Path;
-            if (!File.Exists(path)) { line.Prune(); return; }
-
-            var data = new DataObject();
-            data.SetFileDropList(new StringCollection { path });
+            var items = line.SelectedItems(id);
+            var data = Line.FileTransfer(items);
+            if (data == null) { line.Prune(); return; }
 
             // Windows draws no preview for a plain file drag, so a ghost of
             // the photo follows the pointer. It ignores the mouse, so drop
@@ -137,7 +147,7 @@ namespace Pegline
             var follow = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
             follow.Tick += delegate { ghost.MoveToCursor(); };
             follow.Start();
-            Trace.Write("drag start " + path);
+            Trace.Write("drag start " + items.Length + " item(s)");
             source.GiveFeedback += feedback;
 
             IsDragging = true;
@@ -159,7 +169,7 @@ namespace Pegline
                 line.DraggingId = Guid.Empty;
             }
 
-            Trace.Write("drag end " + result + " exists=" + File.Exists(path));
+            Trace.Write("drag end " + result);
             line.Prune();
             // Explorer finishes a move a moment later. Check again then, so a
             // photo saved into a folder leaves the line.
@@ -180,24 +190,40 @@ namespace Pegline
                 item.Click += delegate { action(); };
                 menu.Items.Add(item);
             };
-            add(Loc.L("Copy", "Copiar", "复制"), () => line.Copy(id));
-            add(Loc.L("Open", "Abrir", "打开"), () => line.Open(id));
-            add(Loc.L("Edit", "Editar", "编辑"), () => line.Markup(id));
-            add(Loc.L("Show in Explorer", "Mostrar en el Explorador", "在资源管理器中显示"), () => line.Reveal(id));
-            bool inInbox = line.IsOwn(id);
-            if (inInbox) add(Loc.L("Save to Desktop", "Guardar en el Escritorio", "保存到桌面"), () => line.SaveToDesktop(id));
-            menu.Items.Add(new Separator());
-            if (inInbox)
+            var batch = line.IsSelected(id) ? line.SelectedItems(id) : new Pegged[0];
+            if (batch.Length > 1)
             {
-                add(Loc.L("Discard", "Descartar", "丢弃"), () => line.Discard(id));
+                add(Loc.L("Copy selected", "Copiar selección", "复制所选"), line.CopySelection);
+                add(Loc.L("Take down selected", "Descolgar selección", "取下所选"), line.DiscardSelection);
+                add(Loc.L("Clear selection", "Quitar selección", "取消选择"), line.ClearSelection);
             }
             else
             {
-                add(Loc.L("Take down", "Descolgar", "取下"), () => line.Discard(id));
-                add(Loc.L("Move to Recycle Bin", "Mover a la Papelera", "移到回收站"), () => line.Trash(id));
+                add(Loc.L("Copy", "Copiar", "复制"), () => line.Copy(id));
+                add(Loc.L("Open", "Abrir", "打开"), () => line.Open(id));
+                var card = line.Find(id);
+                add(card != null && card.IsVideo ? Loc.L("Trim…", "Recortar…", "裁剪…") : Loc.L("Edit", "Editar", "编辑"), () => line.Markup(id));
+                add(Loc.L("Hold above windows", "Mantener sobre las ventanas", "悬浮置顶"), () => line.Hold(id));
+                if (card != null)
+                    add(card.Pinned ? Loc.L("Unpin", "Desfijar", "取消固定") : Loc.L("Pin to line", "Fijar al tendedero", "固定到绳上"),
+                        () => line.TogglePin(id));
+                add(Loc.L("Show in Explorer", "Mostrar en el Explorador", "在资源管理器中显示"), () => line.Reveal(id));
+                bool inInbox = line.IsOwn(id);
+                if (inInbox) add(Loc.L("Save to Desktop", "Guardar en el Escritorio", "保存到桌面"), () => line.SaveToDesktop(id));
+                menu.Items.Add(new Separator());
+                if (inInbox)
+                {
+                    add(Loc.L("Discard", "Descartar", "丢弃"), () => line.Discard(id));
+                }
+                else
+                {
+                    add(Loc.L("Take down", "Descolgar", "取下"), () => line.Discard(id));
+                    add(Loc.L("Move to Recycle Bin", "Mover a la Papelera", "移到回收站"), () => line.Trash(id));
+                }
+
             }
 
-            // The line never takes focus; the menu needs it to close when you
+            // The line normally leaves focus alone; the menu needs it to close when you
             // click elsewhere.
             var src = PresentationSource.FromVisual(target) as HwndSource;
             if (src != null) Native.SetForegroundWindow(src.Handle);

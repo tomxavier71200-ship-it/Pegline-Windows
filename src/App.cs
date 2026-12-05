@@ -18,8 +18,11 @@ namespace Pegline
         readonly LineWindow panel;
         readonly HoverPreview preview;
         readonly Forms.NotifyIcon tray = new Forms.NotifyIcon();
-        ScreenshotWatcher watcher;
+        CaptureFolderWatcher watcher;
+        readonly List<CaptureFolderWatcher> recordingWatchers = new List<CaptureFolderWatcher>();
         readonly ClipboardCatcher catcher;
+        readonly Dictionary<Guid, SearchWindow.Entry> searchIndex = new Dictionary<Guid, SearchWindow.Entry>();
+        SearchWindow searchWindow;
         readonly DispatcherTimer mouseTimer = new DispatcherTimer(DispatcherPriority.Render);
         IntPtr mouseHook;
         Native.HookProc hookProc;   // kept alive while the hook is installed
@@ -88,9 +91,16 @@ namespace Pegline
             panel.PlaceOnScreen();
             UpdateCapacity();
 
-            catcher = new ClipboardCatcher(Capture, Toggle, Snip, HangNote) { Enabled = CatchClipboard };
+            catcher = new ClipboardCatcher(Capture, Toggle, Snip, HangNote, Search, text => HangText(text, false))
+            {
+                Enabled = CatchClipboard,
+                CaptureImages = Settings.Get("copyImages"),
+                CaptureText = Settings.Get("copyText"),
+                CaptureLinks = Settings.Get("copyLinks")
+            };
             LoadKey(ClipboardCatcher.SnipKeyId, "snipKey", Shortcut.DefaultSnip);
             LoadKey(ClipboardCatcher.NoteKeyId, "noteKey", Shortcut.DefaultNote);
+            LoadKey(ClipboardCatcher.SearchKeyId, "searchKey", Shortcut.DefaultSearch);
             StartWatcher();
             SetUpTray();
             WatchBandClicks();
@@ -150,9 +160,11 @@ namespace Pegline
             mouseTimer.Stop();
             Gestures.Interacting -= preview.Hide;
             preview.Close();
+            if (searchWindow != null) searchWindow.Close();
             if (mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(mouseHook);
             catcher.Dispose();
             if (watcher != null) watcher.Stop();
+            foreach (var recordingWatcher in recordingWatchers) recordingWatcher.Stop();
             tray.Visible = false;
             tray.Dispose();
         }
@@ -162,13 +174,34 @@ namespace Pegline
         void StartWatcher()
         {
             if (watcher != null) watcher.Stop();
-            watcher = new ScreenshotWatcher(Native.ScreenshotsFolder(), path =>
+            watcher = new CaptureFolderWatcher(Native.ScreenshotsFolder(), path =>
             {
                 // Win+PrtScn captures the whole screen, so it can fly up from there.
                 var size = Thumbnails.PixelSizeOf(path);
                 WatchCapture(path, CaptureArea.Guess((int)size.Width, (int)size.Height, Native.GetForegroundWindow(), false));
             }, line.Prune);
             watcher.Start();
+            foreach (var recordingWatcher in recordingWatchers) recordingWatcher.Stop();
+            recordingWatchers.Clear();
+            var videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            var locations = new List<string> { Native.ScreenshotsFolder() };
+            if (!string.IsNullOrEmpty(videos))
+            {
+                locations.Add(Path.Combine(videos, "Screen Recordings"));
+                locations.Add(Path.Combine(videos, "Captures"));
+            }
+            var captures = Native.KnownFolder("edc0fe71-98d8-4f4a-b920-c8dc133cb165");
+            if (!string.IsNullOrEmpty(captures)) locations.Add(captures);
+            foreach (var folder in locations.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var recordingWatcher = new CaptureFolderWatcher(folder, path =>
+                {
+                    pendingScreen = Screens.UnderPointer();
+                    line.Hang(path);
+                }, line.Prune, VideoFiles.Accepts);
+                recordingWatchers.Add(recordingWatcher);
+                recordingWatcher.Start();
+            }
         }
 
         void SetCatching(bool on)
@@ -277,7 +310,7 @@ namespace Pegline
 
         void ChangeKey(int id, string setting, string title)
         {
-            int other = id == ClipboardCatcher.SnipKeyId ? ClipboardCatcher.NoteKeyId : ClipboardCatcher.SnipKeyId;
+            int[] shortcuts = { ClipboardCatcher.SnipKeyId, ClipboardCatcher.NoteKeyId, ClipboardCatcher.SearchKeyId };
             var before = catcher.KeyOf(id);
             catcher.SuspendKey(id);
             var dialog = new ShortcutDialog(title, before, key =>
@@ -285,7 +318,7 @@ namespace Pegline
                 if (key != null && key.Equals(Shortcut.Toggle) && catcher.HotKeyRegistered)
                     return Loc.L("Ctrl+Alt+T already shows and hides the line.", "Ctrl+Alt+T ya muestra y oculta el tendedero.",
                                  "Ctrl+Alt+T 已经用来放下 / 收起绳子了。");
-                if (key != null && key.Equals(catcher.KeyOf(other)))
+                if (key != null && shortcuts.Any(other => other != id && key.Equals(catcher.KeyOf(other))))
                     return Loc.L("Pegline already uses this combination for something else.",
                                  "Pegline ya usa esta combinación para otra cosa.",
                                  "这个组合 Pegline 已经用在另一个功能上了。");
@@ -322,10 +355,16 @@ namespace Pegline
                     Forms.ToolTipIcon.Info);
                 return;
             }
-            // The same text again just shows the note already there.
+            HangText(text, true);
+        }
+
+        void HangText(string text, bool revealDuplicate)
+        {
+            // Copying text twice reuses its existing card.
             var same = line.Items.FirstOrDefault(i => !i.Falling && i.IsNote && Notes.Read(i.Path) == text);
             if (same != null)
             {
+                if (!revealDuplicate) return;
                 wanted = true;
                 Refresh();
                 Reveal(false, 2.5);
@@ -420,9 +459,50 @@ namespace Pegline
 
         // Showing and hiding
 
+        void Search()
+        {
+            if (searchWindow != null)
+            {
+                searchWindow.FocusQuery();
+                return;
+            }
+
+            line.ClearSelection();
+            panel.PlaceOnScreen(Screens.UnderPointer());
+            UpdateCapacity();
+            wanted = true;
+            Refresh();
+            Reveal(false, 0);
+            searchWindow = new SearchWindow(line, searchIndex, matches =>
+            {
+                line.KeepSelection(matches);
+                panel.SearchMatches = matches;
+                panel.Sync();
+            });
+            searchWindow.Closed += delegate
+            {
+                searchWindow = null;
+                if (line.LiveCount == 0 && !keepOpen)
+                {
+                    wanted = false;
+                    Refresh();
+                }
+            };
+            searchWindow.Show();
+            var handle = new System.Windows.Interop.WindowInteropHelper(searchWindow).Handle;
+            var bounds = panel.PixelBounds;
+            int width = (int)Math.Round(searchWindow.Width * panel.Scale);
+            Native.SetWindowPos(handle, IntPtr.Zero, bounds.Left + (bounds.Width - width) / 2,
+                bounds.Bottom + 8, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            searchWindow.FocusQuery();
+        }
+
         void ItemsChanged()
         {
+            foreach (var id in searchIndex.Keys.Where(id => line.Find(id) == null).ToArray())
+                searchIndex.Remove(id);
             panel.Sync();
+            if (searchWindow != null) searchWindow.Refresh();
             int live = line.LiveCount;
             if (live > lastLiveCount)
             {
@@ -491,7 +571,12 @@ namespace Pegline
 
         void SetRevealed(bool on)
         {
-            if (!on) preview.Hide();
+            if (!on)
+            {
+                line.ClearSelection();
+                preview.Hide();
+                if (searchWindow != null) searchWindow.Close();
+            }
             if (on == isRevealed) return;
             isRevealed = on;
             line.Revealed = on;
@@ -599,7 +684,7 @@ namespace Pegline
             bool inside = zone.Contains(mouse.X, mouse.Y);
             if (inside && pinned) pinned = false;
 
-            bool busy = pinned || Gestures.IsDragging || Gestures.MenuOpen || line.PressedId != Guid.Empty || now < peekUntil;
+            bool busy = searchWindow != null || pinned || Gestures.IsDragging || Gestures.MenuOpen || line.PressedId != Guid.Empty || now < peekUntil;
             if (inside || busy) awaySince = null;
             else
             {
@@ -628,7 +713,7 @@ namespace Pegline
             {
                 // A note shows all it has on its card; there is no picture to enlarge.
                 var item = line.Find(over);
-                preview.Update(item != null && item.IsNote ? null : item, panel.HoverFrame(over), panel.Screen, now);
+                preview.Update(item != null && (item.IsNote || item.IsVideo) ? null : item, panel.HoverFrame(over), panel.Screen, now);
             }
         }
 
@@ -682,6 +767,17 @@ namespace Pegline
             tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) Toggle(); };
         }
 
+        static void AddCaptureOption(Forms.ToolStripMenuItem parent, string title, string setting, Action<bool> update)
+        {
+            var option = new Forms.ToolStripMenuItem(title) { Checked = Settings.Get(setting), CheckOnClick = true };
+            option.CheckedChanged += delegate
+            {
+                Settings.Set(setting, option.Checked);
+                update(option.Checked);
+            };
+            parent.DropDownItems.Add(option);
+        }
+
         void BuildMenu(Forms.ContextMenuStrip menu)
         {
             menu.Items.Clear();
@@ -702,6 +798,10 @@ namespace Pegline
             if (catcher.Holds(snipId)) snip.ShortcutKeyDisplayString = catcher.KeyOf(snipId).ToString();
             var note = add(Loc.L("Hang copied text as a note", "Colgar el texto copiado como nota", "把复制的文字挂成便签"), HangNote);
             if (catcher.Holds(noteId)) note.ShortcutKeyDisplayString = catcher.KeyOf(noteId).ToString();
+            int searchId = ClipboardCatcher.SearchKeyId;
+            string searchTitle = Loc.L("Search the line", "Buscar en el tendedero", "搜索晾衣绳");
+            var search = add(searchTitle + "…", Search);
+            if (catcher.Holds(searchId)) search.ShortcutKeyDisplayString = catcher.KeyOf(searchId).ToString();
             Func<int, string> keyText = id => catcher.KeyOf(id) == null ? Loc.L("none", "ninguno", "未设置")
                 : catcher.Holds(id) ? catcher.KeyOf(id).ToString()
                 : catcher.KeyOf(id) + Loc.L(" (in use by another app)", " (en uso por otra aplicación)", "（被其他程序占用）");
@@ -710,7 +810,28 @@ namespace Pegline
             add(snipTitle + Loc.L(": ", ": ", "：") + keyText(snipId) + "…", () => ChangeKey(snipId, "snipKey", snipTitle));
             add(noteTitle + Loc.L(": ", ": ", "：") + keyText(noteId) + "…", () => ChangeKey(noteId, "noteKey", noteTitle));
 
-            add(Loc.L("Take everything down", "Descolgar todo", "全部取下"), line.Clear).Enabled = line.LiveCount > 0;
+            string searchKeyTitle = Loc.L("Search shortcut", "Atajo de búsqueda", "搜索快捷键");
+            add(searchKeyTitle + Loc.L(": ", ": ", "：") + keyText(searchId) + "…", () => ChangeKey(searchId, "searchKey", searchKeyTitle));
+
+            var copies = new Forms.ToolStripMenuItem(Loc.L("Hang what you copy", "Colgar lo que copias", "悬挂复制内容"));
+            menu.Items.Add(copies);
+            AddCaptureOption(copies, Loc.L("Images", "Imágenes", "图片"), "copyImages", value => catcher.CaptureImages = value);
+            AddCaptureOption(copies, Loc.L("Text", "Texto", "文字"), "copyText", value => catcher.CaptureText = value);
+            AddCaptureOption(copies, Loc.L("Links", "Enlaces", "链接"), "copyLinks", value => catcher.CaptureLinks = value);
+
+            add(Loc.L("Hang images or recordings…", "Colgar imágenes o grabaciones…", "悬挂图片或录屏…"), () =>
+            {
+                var dialog = new Microsoft.Win32.OpenFileDialog
+                {
+                    Multiselect = true,
+                    Filter = Loc.L("Images and recordings", "Imágenes y grabaciones", "图片和录屏") +
+                        "|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.mp4;*.mov;*.m4v"
+                };
+                if (dialog.ShowDialog() != true) return;
+                pendingScreen = Screens.UnderPointer();
+                foreach (string file in dialog.FileNames) line.Hang(file);
+            });
+            add(Loc.L("Take everything down", "Descolgar todo", "全部取下"), line.Clear).Enabled = line.Items.Any(item => !item.Falling);
 
             int caught = Line.InboxFiles().Length;
             add(string.Format(Loc.L("Delete caught screenshots ({0})…", "Borrar capturas guardadas ({0})…", "清空截图文件（{0} 个）…"), caught),
